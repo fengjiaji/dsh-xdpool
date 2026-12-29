@@ -17,7 +17,7 @@ import { resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/d
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { Context } from '@deepseek-ai/cordis'
-import { badgeLabels, shouldSpellOutFree } from './badges.ts'
+import { badgeLabels, hasFreeBadge } from './badges.ts'
 import type { WorkBuddyCatalog, WorkBuddyModelInfo } from './catalog.ts'
 import { isAggregateCatalog, type AggregateCatalog, type AggregateModelRow } from './aggregate.ts'
 import type { ComboModelRow } from './combos.ts'
@@ -276,51 +276,54 @@ const TAG_LABEL: Readonly<Record<string, string>> = {
   'limited-free': '限时免费',
   'night-discount': '夜间折扣',
 }
-/** Resolve the display suffix (`xN.NN`, promo badges) for one catalog row.
- *  Returns `undefined` when there's nothing to show — the name is left alone
- *  so we don't tack a trailing separator on a plain model. */
-function displaySuffix(info: WorkBuddyModelInfo): string | undefined {
-  const parts: string[] = []
-  // `multiplier: 0` is the gateways' own spelling of "free" (`credits:
-  // "x0.00"`), so it prints as the free badge instead of "x0.00" — which read
-  // as a zero-cost rate and carried no promo label at all.
-  //
-  // `shouldSpellOutFree` suppresses that when the gateway ALSO badged the row:
-  // `hy3` arrives as `multiplier: 0` AND `badge:限时免费`, and emitting both
-  // rendered the one fact twice ("免费 · 限时免费"). The gateway's own wording is
-  // the more informative of the two, so it wins — and the badge loop below
-  // supplies it.
-  if (shouldSpellOutFree(info)) {
-    parts.push('免费')
-  } else if (
-    // The `!== 0` guard is load-bearing, not redundant: a zero-priced row that
-    // carries a badge falls through BOTH branches, and without the guard it
-    // would print the bare rate "x0.00" that the badge exists to replace.
-    info.multiplier !== 0
-    && typeof info.multiplier === 'number'
-    && Number.isFinite(info.multiplier)
-  ) {
-    parts.push(`x${info.multiplier.toFixed(2)}`)
+/** Tone set the host validates on `ModelCatalogModel.badge`. */
+export type CatalogBadgeTone = 'neutral' | 'info' | 'success' | 'warning'
+/** One host-rendered promo chip (`{ text, tone }`). */
+export interface CatalogBadge {
+  readonly text: string
+  readonly tone: CatalogBadgeTone
+}
+/** Resolve the promo chip for one catalog row.
+ *
+ *  Promotions are handed to the host as `badge` and painted by the composer's
+ *  own chip, exactly like the LaoDing Family companion plugin does. Keeping
+ *  them out of `name` is what stops a row that is BOTH zero-priced AND badged
+ *  from reading as `免费 · 限时免费`: the rate half stays `x0.00` and the chip
+ *  carries the wording once.
+ *
+ *  Upstream spells promos two ways and both are honoured: as a `badge:<label>`
+ *  tag (label shown verbatim — translating would need a table that goes stale
+ *  the first time a badge is reworded) and as a bare `free`/`night-discount`
+ *  tag mapped through TAG_LABEL. Free-ish wording is a warning (red) chip,
+ *  everything else informational (blue), matching the reference plugin.
+ */
+function catalogBadge(info: WorkBuddyModelInfo): CatalogBadge | undefined {
+  const labels = badgeLabels(info.tags)
+  if (labels.length > 0) {
+    return { text: labels.join(' · '), tone: hasFreeBadge(info.tags) ? 'warning' : 'info' }
   }
   for (const tag of info.tags ?? []) {
     const label = TAG_LABEL[tag]
-    if (label !== undefined && !parts.includes(label)) parts.push(label)
+    if (label !== undefined) return { text: label, tone: label === '限时免费' ? 'warning' : 'info' }
   }
-  // The gateway ALSO writes promotions into `tags` as `badge:<label>:#RRGGBB`,
-  // which TAG_LABEL above never matched, so a model the gateway had explicitly
-  // marked as promoted used to render like any paid one. Shown verbatim: the
-  // label is already the string a user should read, and translating it here
-  // would need a table that goes stale the first time a badge is reworded.
-  for (const label of badgeLabels(info.tags)) {
-    if (!parts.includes(label)) parts.push(label)
-  }
-  return parts.length === 0 ? undefined : parts.join(DISPLAY_SEPARATOR)
+  return undefined
 }
-/** Apply the catalog's rate + promo badges to one model's display name.
+/** Resolve the rate half of a model's display name (`xN.NN`).
+ *  Returns `undefined` when the catalog declined to quote a rate — the name is
+ *  then left alone instead of gaining a dangling separator. */
+function displaySuffix(info: WorkBuddyModelInfo): string | undefined {
+  const multiplier = info.multiplier
+  // Zero prints as `x0.00`, never `免费`: the gateway's own spelling for a zero
+  // price IS `credits: "x0.00"`, and reserving the word "free" for the chip
+  // keeps the row from stuttering (`免费 · 限时免费`) on `hy3`/`hy4.1-flash`.
+  if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return undefined
+  return `x${multiplier.toFixed(2)}`
+}
+/** Apply the catalog's quoted rate to one model's display name.
  *  Display-only: the wire request is built from `model.id`, so renaming here
  *  cannot affect routing, token, or upstream accounting. DSH 0.1.2's composer
- *  (`ModelSelect`) renders `model.name` only, which is why the rate and
- *  badges ride the name rather than a separate description column. */
+ *  (`ModelSelect`) renders `model.name`, which is why the rate rides the name;
+ *  promo wording rides `badge` instead (see `catalogBadge`). */
 function withCatalogDisplay(name: string, info: WorkBuddyModelInfo): string {
   const suffix = displaySuffix(info)
   return suffix === undefined ? name : `${name}${DISPLAY_SEPARATOR}${suffix}`
@@ -358,6 +361,7 @@ function toPiModel(
   supportsImages = info.supportsImages,
 ): Model<Api> {
   const map = thinkingLevelMap(info)
+  const badge = catalogBadge(info)
   return {
     id: info.id,
     name: withCatalogDisplay(info.name, info),
@@ -370,6 +374,7 @@ function toPiModel(
     maxTokens: info.maxOutputTokens,
     reasoning: map !== undefined,
     ...map === undefined ? {} : { thinkingLevelMap: map },
+    ...badge === undefined ? {} : { badge },
     compat: { ...LOOPBACK_COMPAT, supportsReasoningEffort: map !== undefined },
   } as unknown as Model<Api>
 }
