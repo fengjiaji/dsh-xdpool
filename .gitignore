@@ -53,3 +53,8 @@ tools/aoci/bin/aoci.exe
 
 # 本地隔离与验证目录：测试、审查与构建副本的产物，永不提交
 .tmp/
+
+# 就地改 lib/ 时留下的备份副本（lib/index.js.bak-<tag> 等），永不入库
+lib/*.bak
+lib/*.bak-*
+vendor/channel-pack/*.bak-*
