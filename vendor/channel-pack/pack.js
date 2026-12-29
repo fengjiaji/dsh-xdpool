@@ -31479,6 +31479,35 @@ var AccountPool = class {
    * 只接受比现值**更大**的代次，防止乱序/重复回调把代次写回小值而让同一个
    * 被限流的设备号复活。
    */
+  /**
+   * 强制重置某 provider 下所有账号的冷却标记（不管是否到期）。
+   * includeActive=false 时只清已到期的。
+   */
+  async autoResetCooldownsForProvider(provider, { includeActive = false } = {}) {
+    const now = Date.now();
+    const accounts = this.readAccounts();
+    let cleared = 0;
+    const next = accounts.map((entry) => {
+      if (entry.provider !== provider || !entry.modelRateLimits) return entry;
+      const limits = { ...entry.modelRateLimits };
+      for (const [modelId, resetAtMs] of Object.entries(limits)) {
+        if (includeActive || !(Number(resetAtMs) > now)) {
+          delete limits[modelId];
+          cleared++;
+        }
+      }
+      if (Object.keys(limits).length === 0) {
+        const { modelRateLimits, ...rest } = entry;
+        return rest;
+      }
+      return { ...entry, modelRateLimits: limits };
+    });
+    if (cleared > 0) {
+      await this.writeAccounts(next);
+      this.ctx.logger?.info?.(`[channel-pack] 已重置 ${provider} 的 ${cleared} 个冷却标记${includeActive ? "（含未到期）" : ""}`);
+    }
+    return cleared;
+  }
   async updateTraeCheckinDeviceGeneration(accountId, generation) {
     if (!Number.isFinite(generation) || generation <= 0) return;
     const accounts = this.readAccounts();
@@ -71933,6 +71962,54 @@ function apply(ctx, config = {}) {
     }
   }
   pool.listAllAccounts().then((accounts) => {
+    // ── 冷却监控（本地定制）：到期自动清 + loomy 强制重置 + 假冷却验真 ──
+    const cooldownSweepMs = Math.max(500, Number.parseInt(process.env.DSH_XDPOOL_COOLDOWN_SWEEP_MS ?? "", 10) || 1500);
+    const forceResetMs = Math.max(1000, Number.parseInt(process.env.DSH_XDPOOL_LOOMY_FORCE_RESET_MS ?? "", 10) || 10000);
+    const forceLoomyReset = (process.env.DSH_XDPOOL_LOOMY_FORCE_RESET_COOLDOWN ?? "1") !== "0";
+    const quotaCheckMs = Math.max(1000, Number.parseInt(process.env.DSH_XDPOOL_LOOMY_QUOTA_CHECK_MS ?? "", 10) || 30000);
+    let lastForceReset = 0;
+    const lastQuotaCheck = new Map();
+    const verifyLoomyRecoveredQuota = async () => {
+      let entries;
+      try { entries = pool.listAccountsByProvider(LOOMY.id); } catch { return; }
+      const now = Date.now();
+      for (const entry of entries) {
+        const until = entry.modelRateLimits?.["*"];
+        if (!Number.isFinite(until) || until <= now) continue;
+        if (now - (lastQuotaCheck.get(entry.id) ?? 0) < quotaCheckMs) continue;
+        lastQuotaCheck.set(entry.id, now);
+        try {
+          const resolved = await ctx.credentials.resolve(credentialRef13(entry.credentialRef));
+          if (!resolved) continue;
+          const credential = JSON.parse(resolved.value);
+          const detail = await fetchLoomyCreditDetail(credential, LOOMY, ctx.fetchImpl ?? fetch);
+          if (detail === null) continue;
+          if (detail.permanent > 0 || detail.daily > 0) {
+            const n = await pool.clearModelRateLimits(entry.id, ["*"]);
+            if (n > 0) ctx.logger?.info?.(`[channel-pack] 冷却监控：账号 ${entry.nickname ?? entry.id} 额度已恢复，清除假冷却标记`);
+          }
+        } catch {}
+      }
+    };
+    const sweepCooldowns = async () => {
+      try {
+        const nowMs = Date.now();
+        const cleared = await pool.sweepExpiredRateLimits();
+        if (forceLoomyReset && nowMs - lastForceReset >= forceResetMs) {
+          lastForceReset = nowMs;
+          const n = await pool.autoResetCooldownsForProvider("loomy", { includeActive: true });
+          if (n > 0) ctx.logger?.info?.(`[channel-pack] 冷却监控：loomy 重置 ${n} 个冷却标记（含未到期）`);
+        }
+        await verifyLoomyRecoveredQuota();
+      } catch (error) {
+        ctx.logger?.warn?.(`[channel-pack] 冷却监控扫描失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    void sweepCooldowns();
+    const cooldownTimer = setInterval(() => void sweepCooldowns(), cooldownSweepMs);
+    cooldownTimer.unref?.();
+    ctx.effect(() => () => clearInterval(cooldownTimer), "channel-pack: cooldown auto-reset scheduler");
+
     if (accounts.length === 0) return;
     void refreshAllCredentials();
     const refreshTimer = setInterval(() => void refreshAllCredentials(), REFRESH_INTERVAL_MS);
