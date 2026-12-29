@@ -6,6 +6,7 @@
  * @module dsh-xdpool/index
  */
 import { creditReservesWith } from './credit-reserve.ts'
+import { preferredShimPort, rememberShimPort } from './shim-port.ts'
 import { installSafeFetch, safeFetch } from './safe-fetch.ts'
 import { registerMagpieFusionRoutes } from './magpie-fusion.ts'
 import { createDoubaoLlm, DOUBAO_CHANNEL as DOUBAO_LANE_CHANNEL } from './doubao-llm.ts'
@@ -1978,6 +1979,9 @@ function canonicalJson(value: unknown): string {
       logger: ctx.logger,
       region: 'cn',
       usageRecorder,
+      // Re-use the port the host already stored for this lane; see shim-port.ts.
+      preferredPort: preferredShimPort('cn'),
+      onBound: port => rememberShimPort('cn', port),
       // The composer chip's readout. Both regions share the one book, so a
       // conversation that rotated from the CN gateway to the international one
       // still reports a single current answer instead of leaving a stale row
@@ -2010,7 +2014,17 @@ function canonicalJson(value: unknown): string {
       // other machines.
       lanModels: lanModelsOf,
     }),
-    global: createWorkBuddyShim({ pool: core.pool, client: core.client, catalog: core.catalogs.global, logger: ctx.logger, region: 'global', usageRecorder, sessionRoutes }),
+    global: createWorkBuddyShim({
+      pool: core.pool,
+      client: core.client,
+      catalog: core.catalogs.global,
+      logger: ctx.logger,
+      region: 'global',
+      usageRecorder,
+      sessionRoutes,
+      preferredPort: preferredShimPort('global'),
+      onBound: port => rememberShimPort('global', port),
+    }),
   } as const
   const shim = shims.cn
   /** Resolve a region's loopback origin once it has bound a port. */
@@ -3933,6 +3947,10 @@ function canonicalJson(value: unknown): string {
               region: 'cn',
               usageRecorder,
               sessionRoutes,
+              // One stable port per group lane, keyed by its route id, so a
+              // settings apply does not move the endpoint the host stored.
+              preferredPort: preferredShimPort(routeId),
+              onBound: port => rememberShimPort(routeId, port),
               aggregate: {
                 // Cast at the boundary: `groupView` implements the four methods
                 // the shim actually calls, and nothing else claims to be a

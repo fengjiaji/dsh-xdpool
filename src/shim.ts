@@ -7,7 +7,7 @@
  * `429 soft_rate` never reaches the user as a turn failure.
  *
  * Security model (Host/Origin loopback checks, constant-time bearer compare,
- * random port, in-process secret, body cap, error→status mapping) follows
+ * loopback-only port, in-process secret, body cap, error→status mapping) follows
  * corrinehu/dsh-workbuddy-connect (MIT, Copyright (c) 2026 Corrine Hu), which
  * designed and validated it.
  *
@@ -202,6 +202,17 @@ export interface WorkBuddyShimOptions {
   region?: WorkBuddyRegion
   /** Max accounts to try per request before giving up. */
   maxAttempts?: number
+  /**
+   * Port to re-use if it is free.
+   *
+   * The provider endpoint the host stores is this port, so binding a fresh
+   * ephemeral one on every start leaves the host pointing at last run's port
+   * (`connect-refused`). Callers that persist the bound port (`shim-port.ts`)
+   * pass it back here. Taken port → ephemeral fallback, never a failed start.
+   */
+  preferredPort?: number | undefined
+  /** Called once the socket is bound, with the port actually in use. */
+  onBound?: (port: number) => void
   /**
    * Where per-call usage goes.
    *
@@ -1089,11 +1100,46 @@ function withBareModelId(raw: string, modelId: string): string {
     res.write('data: [DONE]\n\n')
     res.end()
   }
-  const ready = new Promise<void>((resolve, reject) => {
-    server.once('listening', () => resolve())
-    server.once('error', reject)
-  })
-  server.listen(0, '127.0.0.1')
+  const bind = (port: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onListening = (): void => {
+        server.removeListener('error', onError)
+        resolve()
+      }
+      const onError = (error: NodeJS.ErrnoException): void => {
+        server.removeListener('listening', onListening)
+        reject(error)
+      }
+      server.once('listening', onListening)
+      server.once('error', onError)
+      server.listen(port, '127.0.0.1')
+    })
+  /**
+   * Prefer the port the host already knows, then fall back to one the kernel
+   * picks. A taken port is the normal case when two harness instances run, and
+   * it must never stop the plugin from starting.
+   */
+  const ready = (async (): Promise<void> => {
+    const wanted = options.preferredPort
+    if (wanted !== undefined) {
+      try {
+        await bind(wanted)
+        return
+      } catch (error: unknown) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code
+        if (code !== 'EADDRINUSE' && code !== 'EACCES') throw error
+      }
+    }
+    await bind(0)
+  })()
+  void ready
+    .then(() => {
+      const address = server.address()
+      if (address !== null && typeof address !== 'string') options.onBound?.(address.port)
+    })
+    .catch(() => {
+      // `shim.ready` already carries the failure; nothing to add here.
+    })
   const baseUrl = (): string => {
     const address = server.address()
     if (address === null || typeof address === 'string') {
